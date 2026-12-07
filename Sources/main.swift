@@ -266,7 +266,7 @@ final class Stage {
 final class Overlay {
     let card = CardView(frame: .zero)
     private(set) var frame: NSRect = .zero
-    private weak var stage: Stage?
+    private(set) weak var stage: Stage?
 
     init() {
         card.layer?.opacity = 0
@@ -319,6 +319,11 @@ func nearlyEqual(_ a: NSRect, _ b: NSRect) -> Bool {
     abs(a.minX - b.minX) <= 2 && abs(a.minY - b.minY) <= 2 && abs(a.maxX - b.maxX) <= 2 && abs(a.maxY - b.maxY) <= 2
 }
 
+/// Top edge of a Cocoa (bottom-left origin) rect in CG (top-left origin) coordinates.
+func cocoaToCGY(_ r: NSRect) -> CGFloat {
+    (NSScreen.screens.first?.frame.height ?? 0) - r.maxY
+}
+
 func smoothstep(_ a: CGFloat, _ b: CGFloat, _ x: CGFloat) -> CGFloat {
     let t = min(1, max(0, (x - a) / (b - a)))
     return t * t * (3 - 2 * t)
@@ -344,6 +349,7 @@ final class Card {
     var speed: CGFloat = 3000       // px/s, smoothed. Unknown at first, so assume moving.
     var stillFrames = 0             // samples in a row without any movement
     var exactStill = 0              // samples in a row with the exact same rect
+    var moveSpeed: CGFloat = 3000   // px/s at the last sample that actually moved
     var placed: CGRect? = nil       // frame the hidden card was put and drawn at
     var placedTick = 0
     var sliding = false             // moving without changing size: desktop slide or drag
@@ -370,6 +376,7 @@ final class Card {
         let dSize = max(abs(thumb.width - prevThumb.width), abs(thumb.height - prevThumb.height))
         let dPos = max(abs(thumb.minX - prevThumb.minX), abs(thumb.minY - prevThumb.minY))
         let d = max(dSize, dPos)
+        if d > 0.5 { moveSpeed = d / max(dt, 0.006) }
         // Sub-perceptual creep (the tail of an animation, 1-2 px) counts as still; a card
         // already showing tolerates a little more so it doesn't flicker.
         let stillLimit: CGFloat = alpha > 0.5 ? 4 : 2.5
@@ -425,6 +432,7 @@ final class Peek: NSObject, NSApplicationDelegate {
     private var allLanded = false
     private var lastTick: CFTimeInterval = 0
     private var tickCount = 0
+    private var groupWaitSince: CFTimeInterval = 0
     private var searchGeneration = 0
     private let queryQueue = DispatchQueue(label: "peek.track", qos: .userInteractive)
     private var queryInFlight = false
@@ -629,49 +637,75 @@ final class Peek: NSObject, NSApplicationDelegate {
         // it, a transition is starting and we can't see where windows are going.
         let stalled = queryInFlight && now - queryStartedAt > 0.016
 
-        var dead: [CGWindowID] = []
+        // Which cards may show this frame. Cards appear together: the first ones wait until
+        // every window that will get a card is ready, so they fade in as one.
+        var ready: [CGWindowID: Bool] = [:]
+        var allReady = true, anyVisible = false, anyReady = false
         for (wid, card) in cards {
-            // A card only ever shows on a window that has come to rest in Mission Control.
-            // While windows move (swiping, switching desktops, dragging) cards are hidden,
-            // so a card never travels with or chases a window.
-            var target = visibility(wid, card)
-            if stalled && !(card.landed && settled) { target = 0 }   // can't see; don't guess
+            var r = isReady(card)
+            if stalled && !(card.landed && allLanded) { r = false }      // can't see; don't guess
             // Mission Control's shield is missing (closing, or recreated after a desktop
             // switch): nothing new appears until it's back.
-            if shieldMissingSince != 0 { target = min(target, card.alpha) }
+            if shieldMissingSince != 0 && card.alpha == 0 { r = false }
+            ready[wid] = r
+            if card.alpha > 0 || card.placed != nil { anyVisible = true }
+            if r { anyReady = true }
+            // (Overlap counts as "not ready yet": windows cross each other on the way in.)
+            if !r && !card.gone && card.onScreen && card.everTransformed && !closing(card) {
+                allReady = false
+            }
+        }
+        // Don't wait forever for a window that never gets ready (one left covered by
+        // another, say): after 150 ms the ready ones go ahead.
+        if anyReady && !allReady && !anyVisible {
+            if groupWaitSince == 0 { groupWaitSince = now }
+            if now - groupWaitSince > 0.15 { allReady = true }
+        } else {
+            groupWaitSince = 0
+        }
+
+        var dead: [CGWindowID] = []
+        for (wid, card) in cards {
+            let r = ready[wid] ?? false
+            let target: CGFloat = r && (anyVisible || allReady) ? 1 : 0
             if debugOn && (target > 0.5) != card.lastShow {
                 card.lastShow = target > 0.5
-                debug("card \(wid) show=\(card.lastShow) stalled=\(stalled) gone=\(card.gone) ever=\(card.everTransformed) still=\(card.stillFrames) sliding=\(card.sliding) overlap=\(card.overlapped) onScreen=\(card.onScreen) settled=\(settled) closing=\(closing(card))")
+                debug("card \(wid) show=\(card.lastShow) ready=\(r) all=\(allReady) still=\(card.stillFrames) v=\(Int(card.moveSpeed)) recede=\(card.receding) sliding=\(card.sliding) overlap=\(card.overlapped) onScreen=\(card.onScreen) settled=\(settled) closing=\(closing(card))")
             }
             let o = card.overlay
-            let f = pixelRect(cgToCocoa(card.thumb))
-            if card.alpha > 0 && (target == 0 || !nearlyEqual(o.frame, f)) {
-                // Its window moved (or must not show): gone at once. A visible card never
-                // travels with a window.
-                card.alpha = 0
-                card.placed = nil
-            } else if card.alpha > 0 && o.frame != f {
-                // Mission Control's last 1-2 px of settling (it keeps nudging windows for
-                // ~100 ms after it says it's done): snap so the card stays exactly the
-                // window's size. Too small to see as movement.
-                o.place(f, on: stage(for: f))
-                card.placed = f
-            }
-            if target > 0 && card.alpha == 0 && card.placed != f {
-                // Step 1, still invisible: put the card exactly on the window and draw it
-                // there, and push that to the screen.
-                o.alpha = 0
-                o.card.windowScale = card.real.width > 0 ? card.thumb.width / card.real.width : 0.5
-                o.place(f, on: stage(for: f))
-                CATransaction.flush()
-                card.placed = f
-                card.placedTick = tickCount
-            } else if target > card.alpha && card.placed == f && tickCount - card.placedTick >= 2 {
-                // Step 2, a couple of frames later (the placement is on screen by now): fade in.
-                card.alpha = min(target, card.alpha + CGFloat(dt) / 0.07)   // 70 ms, linear
+            if target == 0 {
+                if card.alpha > 0 && !card.gone {
+                    // Leaving (swipe down, closing, desktop switch): fade out, still following
+                    // the window so it goes with it. 100 ms when the window moves slowly
+                    // (a finger swipe); quicker the faster it moves, so it never trails.
+                    follow(card, link)
+                    let moving = card.stillFrames == 0 ? card.moveSpeed : 0
+                    // Closing by keyboard or click zooms windows away at once: go quickly too.
+                    let duration = closing(card) ? 0.035 : 0.1 / max(1, moving / 700)
+                    card.alpha = max(0, card.alpha - CGFloat(dt) / duration)
+                } else {
+                    card.alpha = 0                      // window gone or covered: at once
+                }
+                if card.alpha == 0 { card.placed = nil }
+            } else {
+                let firstFrame = card.placed == nil
+                if firstFrame {
+                    // Step 1, still invisible: put the card on the window and draw it there.
+                    o.alpha = 0
+                    o.card.windowScale = card.real.width > 0 ? card.thumb.width / card.real.width : 0.5
+                }
+                follow(card, link)
+                if firstFrame {
+                    CATransaction.flush()
+                    card.placedTick = tickCount
+                }
+                // Step 2, from the next frame: fade in (70 ms), all cards in step.
+                if tickCount > card.placedTick {
+                    card.alpha = min(1, card.alpha + CGFloat(dt) / 0.07)
+                }
             }
             if card.gone && card.alpha == 0 { o.alpha = 0; dead.append(wid); continue }
-            if traceOn { debug(String(format: "D %.4f %u %.1f %.1f %.1f %.1f %.3f", link.targetTimestamp, wid, card.thumb.minX, card.thumb.minY, card.thumb.width, card.thumb.height, card.alpha)) }
+            if traceOn { debug(String(format: "D %.4f %u %.1f %.1f %.1f %.1f %.3f", link.targetTimestamp, wid, o.frame.minX, cocoaToCGY(o.frame), o.frame.width, o.frame.height, card.alpha)) }
             o.alpha = card.alpha
         }
         for wid in dead {
@@ -679,16 +713,44 @@ final class Peek: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 1 when this window's card should show, else 0.
-    private func visibility(_ wid: CGWindowID, _ card: Card) -> CGFloat {
-        guard !closing(card), !card.gone, card.everTransformed, card.onScreen, !card.overlapped,
-              card.landed, settled else { return 0 }
-        // Before first showing, be sure the window has really stopped, not just paused for a
-        // frame or two mid-animation (the window server sometimes repeats a position).
-        if card.alpha == 0 && (card.exactStill < 4 || card.stillFrames < (card.sliding ? 6 : 4)) { return 0 }
+    /// Put the card on its window for the frame being drawn. While the window moves, lead
+    /// the last sample to when this frame is shown so the card sits on the window.
+    private func follow(_ card: Card, _ link: CADisplayLink) {
+        var g = card.thumb
+        let sdt = card.sampleTime - card.prevSampleTime
+        if card.stillFrames == 0, card.prevSampleTime > 0, sdt > 0.004, sdt < 0.04 {
+            let lead = min(0.017, max(0, link.targetTimestamp - card.sampleTime))
+            let k = min(1.5, CGFloat(lead / sdt))
+            g = CGRect(x: g.minX + (g.minX - card.prevThumb.minX) * k,
+                       y: g.minY + (g.minY - card.prevThumb.minY) * k,
+                       width: g.width + (g.width - card.prevThumb.width) * k,
+                       height: g.height + (g.height - card.prevThumb.height) * k)
+        }
+        let f = pixelRect(cgToCocoa(g))
+        let o = card.overlay
+        // Keep a card on the screen it's on while it leaves (sliding off an edge).
+        let st = card.placed != nil ? (o.stage ?? stage(for: f)) : stage(for: f)
+        if o.frame != f || o.stage !== st { o.place(f, on: st) }
+        card.placed = f
+    }
+
+    /// Whether this window's card may show now: its window is at rest in Mission Control,
+    /// or in the last slow stretch of arriving there (the card then follows it in).
+    private func isReady(_ card: Card) -> Bool {
+        guard !closing(card), !card.gone, card.everTransformed, card.onScreen, !card.overlapped else { return false }
+        // Fingers on the trackpad: the user may be moving the windows, so nothing new appears.
+        // A card already showing stays until its window actually moves.
+        if fingerCount >= 2 && card.alpha == 0 && card.placed == nil { return false }
         // A window resting at its own frame (as at the end of closing) isn't in Mission
         // Control any more.
-        return card.lastProgress > 0.15 ? 1 : 0
+        guard card.lastProgress > 0.15 else { return false }
+        if card.landed && allLanded {
+            // At rest. Before first showing, be sure it really stopped, not just paused for
+            // a frame or two mid-animation (the window server sometimes repeats a position).
+            return card.alpha > 0 || card.placed != nil || (card.exactStill >= 4 && card.stillFrames >= (card.sliding ? 6 : 4))
+        }
+        // Arriving: slowing into its spot (not leaving, not a desktop slide or drag).
+        return !card.receding && !card.sliding && card.moveSpeed < 600
     }
 
     private func final(for wid: CGWindowID, _ card: Card) -> CGRect? {
