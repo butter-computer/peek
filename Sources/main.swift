@@ -460,6 +460,17 @@ final class Peek: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         Peek.shared = self
+        // Open at login by default, once; after that the menu toggle decides. Only from
+        // the installed copy, so dev builds don't register themselves.
+        let d = UserDefaults.standard
+        if !d.bool(forKey: "loginItemSet") && Bundle.main.bundlePath.hasPrefix("/Applications/") {
+            do {
+                if SMAppService.mainApp.status != .enabled { try SMAppService.mainApp.register() }
+                d.set(true, forKey: "loginItemSet")
+            } catch {
+                NSLog("Peek: login item registration failed: \(error)")
+            }
+        }
         setupStatusItem()
         setupSentinel()
         // Private SkyLight event 1508: posted the instant Mission Control starts opening
