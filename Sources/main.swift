@@ -106,7 +106,7 @@ func startTrackpadWatch() {
 
 // Behind-window blur with our own radius. This is the same CABackdropLayer that
 // NSVisualEffectView uses internally (which is locked to radius 30), built directly.
-let blurRadius: CGFloat = 16
+let blurRadius: CGFloat = 8
 
 func makeBlurView() -> NSView {
     guard let backdropClass = NSClassFromString("CABackdropLayer") as? CALayer.Type,
@@ -125,7 +125,7 @@ func makeBlurView() -> NSView {
     }
     let backdrop = backdropClass.init()
     backdrop.setValue(true, forKey: "windowServerAware")    // sample what's behind the window
-    backdrop.setValue(0.25, forKey: "scale")                // blur at quarter res: cheap
+    backdrop.setValue(0.5, forKey: "scale")                 // blur at half res: cheap, still sharp enough
     backdrop.filters = [
         filter("gaussianBlur", ["inputRadius": blurRadius, "inputNormalizeEdges": true]),
         filter("colorSaturate", ["inputAmount": 1.5]),
@@ -179,6 +179,17 @@ final class CardView: NSView {
         content.addSubview(name)
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    /// Opacity of the icon and name alone (the blur behind them is the card's own opacity).
+    var contentAlpha: CGFloat = 1 {
+        didSet {
+            guard contentAlpha != oldValue else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            content.layer?.opacity = Float(contentAlpha)
+            CATransaction.commit()
+        }
+    }
 
     func configure(icon img: NSImage?, name text: String) {
         icon.image = img
@@ -350,11 +361,14 @@ final class Card {
     var stillFrames = 0             // samples in a row without any movement
     var exactStill = 0              // samples in a row with the exact same rect
     var moveSpeed: CGFloat = 3000   // px/s at the last sample that actually moved
+    var contentAlpha: CGFloat = 0   // icon + name, on top of the blur (alpha)
+    var full = false                // showing icon and name, not just the blur
     var placed: CGRect? = nil       // frame the hidden card was put and drawn at
     var placedTick = 0
     var sliding = false             // moving without changing size: desktop slide or drag
     var receding = false            // heading out of Mission Control (back to its real frame)
     var lastProgress: CGFloat = -1
+    var hasFinal = false            // lastProgress measured against a known final spot
     var lastShow = false
 
     init(overlay: Overlay, sample: Sample, time: CFTimeInterval) {
@@ -648,7 +662,7 @@ final class Peek: NSObject, NSApplicationDelegate {
             // switch): nothing new appears until it's back.
             if shieldMissingSince != 0 && card.alpha == 0 { r = false }
             ready[wid] = r
-            if card.alpha > 0 || card.placed != nil { anyVisible = true }
+            if card.full { anyVisible = true }
             if r { anyReady = true }
             // (Overlap counts as "not ready yet": windows cross each other on the way in.)
             if !r && !card.gone && card.onScreen && card.everTransformed && !closing(card) {
@@ -667,13 +681,18 @@ final class Peek: NSObject, NSApplicationDelegate {
         var dead: [CGWindowID] = []
         for (wid, card) in cards {
             let r = ready[wid] ?? false
-            let target: CGFloat = r && (anyVisible || allReady) ? 1 : 0
-            if debugOn && (target > 0.5) != card.lastShow {
-                card.lastShow = target > 0.5
-                debug("card \(wid) show=\(card.lastShow) ready=\(r) all=\(allReady) still=\(card.stillFrames) v=\(Int(card.moveSpeed)) recede=\(card.receding) sliding=\(card.sliding) overlap=\(card.overlapped) onScreen=\(card.onScreen) settled=\(settled) closing=\(closing(card))")
+            let full = r && (anyVisible || allReady)
+            // While windows swipe in, the blur alone starts appearing on them a little before
+            // they arrive; the icon and name come once they've arrived.
+            let pre = full ? 0 : approachBlur(card, stalled: stalled)
+            if debugOn && full != card.lastShow {
+                card.lastShow = full
+                debug("card \(wid) show=\(full) ready=\(r) all=\(allReady) pre=\(String(format: "%.2f", pre)) still=\(card.stillFrames) v=\(Int(card.moveSpeed)) recede=\(card.receding) sliding=\(card.sliding) overlap=\(card.overlapped) onScreen=\(card.onScreen) settled=\(settled) closing=\(closing(card))")
             }
             let o = card.overlay
-            if target == 0 {
+            let leaving = !full && (pre == 0 || card.contentAlpha > 0)
+            if leaving {
+                card.full = false
                 if card.alpha > 0 && !card.gone {
                     // Leaving (swipe down, closing, desktop switch): fade out, still following
                     // the window so it goes with it. 100 ms when the window moves slowly
@@ -686,12 +705,13 @@ final class Peek: NSObject, NSApplicationDelegate {
                 } else {
                     card.alpha = 0                      // window gone or covered: at once
                 }
-                if card.alpha == 0 { card.placed = nil }
+                if card.alpha == 0 { card.placed = nil; card.contentAlpha = 0 }
             } else {
                 let firstFrame = card.placed == nil
                 if firstFrame {
                     // Step 1, still invisible: put the card on the window and draw it there.
                     o.alpha = 0
+                    o.card.contentAlpha = 0
                     o.card.windowScale = card.real.width > 0 ? card.thumb.width / card.real.width : 0.5
                 }
                 follow(card, link)
@@ -699,18 +719,42 @@ final class Peek: NSObject, NSApplicationDelegate {
                     CATransaction.flush()
                     card.placedTick = tickCount
                 }
-                // Step 2, from the next frame: fade in (70 ms), all cards in step.
+                // Step 2, from the next frame on.
                 if tickCount > card.placedTick {
-                    card.alpha = min(1, card.alpha + CGFloat(dt) / 0.07)
+                    let step = CGFloat(dt) / 0.07
+                    if full {
+                        // Arrived: blur to full and icon + name in (70 ms), all cards in step.
+                        card.full = true
+                        card.alpha = min(1, card.alpha + step)
+                        card.contentAlpha = min(1, card.contentAlpha + step)
+                    } else {
+                        // Swiping in: the blur tracks how far the window has come.
+                        card.alpha = pre > card.alpha ? min(pre, card.alpha + step) : pre
+                    }
                 }
             }
             if card.gone && card.alpha == 0 { o.alpha = 0; dead.append(wid); continue }
             if traceOn { debug(String(format: "D %.4f %u %.1f %.1f %.1f %.1f %.3f", link.targetTimestamp, wid, o.frame.minX, cocoaToCGY(o.frame), o.frame.width, o.frame.height, card.alpha)) }
+            o.card.contentAlpha = card.contentAlpha
             o.alpha = card.alpha
         }
         for wid in dead {
             if let c = cards.removeValue(forKey: wid) { recycle(c) }
         }
+    }
+
+    /// How much blur a window swiping into Mission Control gets: none for most of the trip,
+    /// rising to full as it nears its spot. Fingers may still be down.
+    private func approachBlur(_ card: Card, stalled: Bool) -> CGFloat {
+        guard !closing(card), !card.gone, card.everTransformed, card.onScreen, !card.overlapped,
+              !card.receding, !card.sliding else { return 0 }
+        if shieldMissingSince != 0 || stalled { return card.alpha }   // can't see: hold
+        // Without a known final spot progress is a rough guess that reads low, so ramp sooner.
+        var b = card.hasFinal ? smoothstep(0.3, 0.8, card.lastProgress)
+                              : smoothstep(0.2, 0.55, card.lastProgress)
+        // Moving too fast to sit on the window (a keyboard open mid-flight): hold back.
+        if card.stillFrames == 0 { b *= 1 - min(1, max(0, (card.moveSpeed - 3000) / 2000)) }
+        return b
     }
 
     /// Put the card on its window for the frame being drawn. While the window moves, lead
@@ -740,7 +784,8 @@ final class Peek: NSObject, NSApplicationDelegate {
         guard !closing(card), !card.gone, card.everTransformed, card.onScreen, !card.overlapped else { return false }
         // Fingers on the trackpad: the user may be moving the windows, so nothing new appears.
         // A card already showing stays until its window actually moves.
-        if fingerCount >= 2 && card.alpha == 0 && card.placed == nil { return false }
+        // (Only the blur follows a finger swipe in; icon and name wait for the fingers.)
+        if fingerCount >= 2 && !card.full { return false }
         // A window resting at its own frame (as at the end of closing) isn't in Mission
         // Control any more.
         guard card.lastProgress > 0.15 else { return false }
@@ -750,7 +795,8 @@ final class Peek: NSObject, NSApplicationDelegate {
             return card.alpha > 0 || card.placed != nil || (card.exactStill >= 4 && card.stillFrames >= (card.sliding ? 6 : 4))
         }
         // Arriving: slowing into its spot (not leaving, not a desktop slide or drag).
-        return !card.receding && !card.sliding && card.moveSpeed < 600
+        // The blur goes first, so icon and name only once it's mostly up.
+        return !card.receding && !card.sliding && card.moveSpeed < 600 && card.alpha >= 0.6
     }
 
     private func final(for wid: CGWindowID, _ card: Card) -> CGRect? {
@@ -834,7 +880,9 @@ final class Peek: NSObject, NSApplicationDelegate {
                 card = Card(overlay: o, sample: s, time: t)
                 cards[wid] = card
             }
-            let p = card.progress(final: final(for: wid, card))
+            let fin = final(for: wid, card)
+            card.hasFinal = fin != nil
+            let p = card.progress(final: fin)
             if p > 0.2 { card.everTransformed = true }
             if card.lastProgress >= 0 {
                 if p < card.lastProgress - 0.003 { card.receding = true }
