@@ -106,11 +106,24 @@ func startTrackpadWatch() {
 
 // Behind-window blur with our own radius. This is the same CABackdropLayer that
 // NSVisualEffectView uses internally (which is locked to radius 30), built directly.
-let blurRadius: CGFloat = 8
+
+/// The backdrop's filters for a blur radius (0: no blur, just the colour boost).
+func blurFilters(_ radius: CGFloat) -> [Any] {
+    guard let filterClass = NSClassFromString("CAFilter") as? NSObject.Type else { return [] }
+    func filter(_ type: String, _ values: [String: Any]) -> NSObject? {
+        let f = filterClass.perform(NSSelectorFromString("filterWithType:"), with: type)?.takeUnretainedValue() as? NSObject
+        for (k, v) in values { f?.setValue(v, forKey: k) }
+        return f
+    }
+    return [
+        radius > 0 ? filter("gaussianBlur", ["inputRadius": radius, "inputNormalizeEdges": true]) : nil,
+        filter("colorSaturate", ["inputAmount": 1.5]),
+    ].compactMap { $0 }
+}
 
 func makeBlurView() -> NSView {
     guard let backdropClass = NSClassFromString("CABackdropLayer") as? CALayer.Type,
-          let filterClass = NSClassFromString("CAFilter") as? NSObject.Type else {
+          NSClassFromString("CAFilter") != nil else {
         let v = NSVisualEffectView()          // fallback: stock (heavier) blur
         v.material = .hudWindow
         v.blendingMode = .behindWindow
@@ -118,133 +131,17 @@ func makeBlurView() -> NSView {
         v.appearance = NSAppearance(named: .darkAqua)
         return v
     }
-    func filter(_ type: String, _ values: [String: Any]) -> NSObject? {
-        let f = filterClass.perform(NSSelectorFromString("filterWithType:"), with: type)?.takeUnretainedValue() as? NSObject
-        for (k, v) in values { f?.setValue(v, forKey: k) }
-        return f
-    }
     let backdrop = backdropClass.init()
     backdrop.setValue(true, forKey: "windowServerAware")    // sample what's behind the window
     backdrop.setValue(0.5, forKey: "scale")                 // blur at half res: cheap, still sharp enough
-    backdrop.filters = [
-        filter("gaussianBlur", ["inputRadius": blurRadius, "inputNormalizeEdges": true]),
-        filter("colorSaturate", ["inputAmount": 1.5]),
-    ].compactMap { $0 }
+    backdrop.filters = blurFilters(Settings.blurRadius)
     let v = NSView()
     v.wantsLayer = true
     v.layer = backdrop
     return v
 }
 
-final class CardView: NSView {
-    private let blur = makeBlurView()
-    private let dim = NSView()
-    private let content = NSView()          // icon + name, scaled slightly as it fades in
-    private let icon = NSImageView()
-    private let name = NSTextField(labelWithString: "")
-    private var lastSize = NSSize.zero
-    private var reveal: CGFloat = 1
-    /// Thumbnail size / real window size, so the card's corners are at least as round as
-    /// the window's own (macOS window corners are ~16-26 pt) and never poke outside it.
-    var windowScale: CGFloat = 0.5 { didSet { if windowScale != oldValue { lastSize = .zero; needsLayout = true } } }
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        layer?.masksToBounds = true
-        blur.appearance = NSAppearance(named: .darkAqua)
-        blur.autoresizingMask = [.width, .height]
-        addSubview(blur)
-
-        dim.wantsLayer = true
-        dim.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.32).cgColor
-        dim.autoresizingMask = [.width, .height]
-        addSubview(dim)
-
-        content.wantsLayer = true
-        content.autoresizingMask = [.width, .height]
-        addSubview(content)
-        icon.imageScaling = .scaleProportionallyUpOrDown
-        content.addSubview(icon)
-
-        name.textColor = .white
-        name.alignment = .center
-        name.lineBreakMode = .byTruncatingTail
-        name.maximumNumberOfLines = 1
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
-        shadow.shadowBlurRadius = 6
-        shadow.shadowOffset = NSSize(width: 0, height: -1)
-        name.shadow = shadow
-        content.addSubview(name)
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    /// Opacity of the icon and name alone (the blur behind them is the card's own opacity).
-    var contentAlpha: CGFloat = 1 {
-        didSet {
-            guard contentAlpha != oldValue else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            content.layer?.opacity = Float(contentAlpha)
-            CATransaction.commit()
-        }
-    }
-
-    func configure(icon img: NSImage?, name text: String) {
-        icon.image = img
-        name.stringValue = text
-        lastSize = .zero
-        needsLayout = true
-    }
-
-    /// 0...1 as the card fades in: the icon and name grow from 94% to full size.
-    func setReveal(_ r: CGFloat) {
-        let q = (r * 50).rounded() / 50
-        guard q != reveal else { return }
-        reveal = q
-        applyReveal()
-    }
-
-    private func applyReveal() {
-        let sc = 0.94 + 0.06 * reveal
-        let c = CGPoint(x: bounds.midX, y: bounds.midY)
-        var t = CATransform3DMakeTranslation(c.x, c.y, 0)
-        t = CATransform3DScale(t, sc, sc, 1)
-        t = CATransform3DTranslate(t, -c.x, -c.y, 0)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        content.layer?.sublayerTransform = t
-        CATransaction.commit()
-    }
-
-    override func layout() {
-        super.layout()
-        let b = bounds
-        guard b.size != lastSize else { return }
-        lastSize = b.size
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)   // follow the thumbnail exactly, no implicit tweening
-        defer { CATransaction.commit() }
-        blur.frame = b
-        dim.frame = b
-        content.frame = b
-        applyReveal()
-        layer?.cornerRadius = max(min(14, max(6, min(b.width, b.height) * 0.028)), 26 * windowScale)
-
-        let side = min(128, max(32, min(b.width * 0.12, b.height * 0.2)))
-        let fontSize = (side * 0.52).rounded()
-        if name.font?.pointSize != fontSize {
-            name.font = .systemFont(ofSize: fontSize, weight: .semibold)
-        }
-        let textH = ceil(fontSize * 1.25)
-        let gap = side * 0.22
-        let total = side + gap + textH
-        let top = b.midY + total / 2
-        icon.frame = NSRect(x: b.midX - side / 2, y: top - side, width: side, height: side)
-        name.frame = NSRect(x: b.minX + 12, y: top - side - gap - textH, width: b.width - 24, height: textH)
-    }
-}
+// Settings, styles and the card view itself: Styles.swift.
 
 /// One per screen: a transparent, click-through window covering the whole screen that is
 /// never moved or resized. Cards are views inside it. (Moving a window while Mission Control
@@ -1012,6 +909,15 @@ final class Peek: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(withTitle: "Peek: swipe up to label windows", action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(.separator())
+        menu.addItem(submenu("Style", CardStyle.allCases.map { ($0.title, $0.rawValue as Any) },
+                             current: { Settings.style.rawValue }) { Settings.style = CardStyle(rawValue: $0 as! String) ?? .clean })
+        menu.addItem(submenu("Show", Show.allCases.map { ($0.title, $0.rawValue as Any) },
+                             current: { Settings.show.rawValue }) { Settings.show = Show(rawValue: $0 as! String) ?? .both })
+        menu.addItem(submenu("Size", Settings.sizes.map { ($0.0, $0.1 as Any) },
+                             current: { Settings.size }) { Settings.size = $0 as! CGFloat })
+        menu.addItem(submenu("Blur", Settings.blurs.map { ($0 == 0 ? "Off" : "\($0)%", $0 as Any) },
+                             current: { Settings.blur }) { Settings.blur = $0 as! Int })
+        menu.addItem(.separator())
         let login = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin(_:)), keyEquivalent: "")
         login.target = self
         login.state = agentInstalled ? .on : .off
@@ -1020,6 +926,22 @@ final class Peek: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Quit Peek", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
     }
+
+    /// A submenu of choices with a check on the current one.
+    private func submenu(_ title: String, _ choices: [(String, Any)], current: @escaping () -> AnyHashable,
+                         set: @escaping (Any) -> Void) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        for (label, value) in choices {
+            let c = MenuChoice(title: label, value: value) { set(value) }
+            c.isCurrent = { (value as? AnyHashable) == current() }
+            sub.addItem(c)
+        }
+        sub.delegate = menuChecks
+        item.submenu = sub
+        return item
+    }
+    private let menuChecks = MenuChecks()
 
     @objc private func toggleLogin(_ item: NSMenuItem) {
         // On: launchd runs Peek from now on (at login, and again if it ever dies).
@@ -1032,6 +954,26 @@ final class Peek: NSObject, NSApplicationDelegate {
             removeAgent()
         }
         item.state = agentInstalled ? .on : .off
+    }
+}
+
+/// A menu choice that runs a closure and knows whether it's the current setting.
+final class MenuChoice: NSMenuItem {
+    private let run: () -> Void
+    var isCurrent: () -> Bool = { false }
+    init(title: String, value: Any, run: @escaping () -> Void) {
+        self.run = run
+        super.init(title: title, action: #selector(pick), keyEquivalent: "")
+        target = self
+    }
+    required init(coder: NSCoder) { fatalError() }
+    @objc private func pick() { run() }
+}
+
+/// Ticks the current choice whenever a settings submenu opens.
+final class MenuChecks: NSObject, NSMenuDelegate {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        for case let c as MenuChoice in menu.items { c.state = c.isCurrent() ? .on : .off }
     }
 }
 
