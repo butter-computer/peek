@@ -893,7 +893,10 @@ final class Peek: NSObject, NSApplicationDelegate {
             }
             let fin = final(for: wid, card)
             card.hasFinal = fin != nil
-            let p = card.progress(final: fin)
+            var p = card.progress(final: fin)
+            // Big windows barely shrink in Mission Control, so the guess above stays low for
+            // them. At rest with fingers off, a window away from its own frame is in place.
+            if fin == nil && settled && card.landed && distance(card.real, card.thumb) > 8 { p = 1 }
             if p > 0.2 { card.everTransformed = true }
             if card.lastProgress >= 0 {
                 if p < card.lastProgress - 0.003 { card.receding = true }
