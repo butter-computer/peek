@@ -9,7 +9,9 @@ cp Info.plist "$APP/Contents/Info.plist"
 codesign --force --sign - "$APP"
 echo "built $APP"
 if [[ "$1" == "--install" ]]; then
-  pkill -x Peek || true
+  # Quit it cleanly (exit 0) so launchd doesn't restart the old copy mid-swap.
+  osascript -e 'quit app id "dev.nihal.peek"' 2>/dev/null || true
+  sleep 0.5; pkill -x Peek || true
   rm -rf /Applications/Peek.app && cp -R "$APP" /Applications/
   open /Applications/Peek.app
   echo "installed /Applications/Peek.app"

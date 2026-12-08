@@ -448,8 +448,13 @@ final class Peek: NSObject, NSApplicationDelegate {
     private var tickCount = 0
     private var groupWaitSince: CFTimeInterval = 0
     private var searchGeneration = 0
-    private let queryQueue = DispatchQueue(label: "peek.track", qos: .userInteractive)
+    private var queryQueue = DispatchQueue(label: "peek.track", qos: .userInteractive)
+    private var queryGeneration = 0
     private var queryInFlight = false
+    private var sessionStart: CFTimeInterval = 0
+    private var stuckChecks = 0       // failed health checks in a row
+    private var lastEventAt: CFTimeInterval = 0
+    private var missedOpenings = 0    // times the watchdog found Mission Control open unnoticed
     private var queryStartedAt: CFTimeInterval = 0
     private var shieldMissingSince: CFTimeInterval = 0
     private var closingSince: CFTimeInterval = 0   // a close (no swipe) was confirmed then
@@ -460,17 +465,9 @@ final class Peek: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         Peek.shared = self
-        // Open at login by default, once; after that the menu toggle decides. Only from
-        // the installed copy, so dev builds don't register themselves.
-        let d = UserDefaults.standard
-        if !d.bool(forKey: "loginItemSet") && Bundle.main.bundlePath.hasPrefix("/Applications/") {
-            do {
-                if SMAppService.mainApp.status != .enabled { try SMAppService.mainApp.register() }
-                d.set(true, forKey: "loginItemSet")
-            } catch {
-                NSLog("Peek: login item registration failed: \(error)")
-            }
-        }
+        // Run as the launchd agent's copy (restarted if it ever dies); see Keeper.swift.
+        guard takeOverOrHandOff() else { exit(0) }
+        startHangWatch()
         setupStatusItem()
         setupSentinel()
         // Private SkyLight event 1508: posted the instant Mission Control starts opening
@@ -503,11 +500,14 @@ final class Peek: NSObject, NSApplicationDelegate {
                 self?.reset(n.name.rawValue)
             }
         }
-        // Self-check every 2 s (a few microseconds): Peek must never stay stuck believing
-        // Mission Control is open, or it would ignore every later swipe.
-        let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.watchdog() }
-        t.tolerance = 1
+        // Self-check twice a second (one window-list read, ~2 ms): Peek must never miss
+        // Mission Control or stay stuck, whatever went wrong.
+        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.watchdog() }
+        t.tolerance = 0.15
         RunLoop.main.add(t, forMode: .common)
+        let look = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.lookout() }
+        look.tolerance = 0.02
+        RunLoop.main.add(look, forMode: .common)
     }
 
     /// End any session and look again for Mission Control (it may be open right now).
@@ -517,12 +517,50 @@ final class Peek: NSObject, NSApplicationDelegate {
     }
 
     private func watchdog() {
-        guard showing else { return }
         let now = CACurrentMediaTime()
+        // A window-list read that never came back (window server stall) would freeze every
+        // card. Drop it and read on a fresh queue; its late answer is ignored.
+        if queryInFlight && now - queryStartedAt > 1 {
+            debug("watchdog: window query hung")
+            queryGeneration += 1
+            queryQueue = DispatchQueue(label: "peek.track.\(queryGeneration)", qos: .userInteractive)
+            queryInFlight = false
+        }
+        guard showing else { return }
         // Frames stopped arriving (display link stalled, screen went away): recover.
-        if now - lastTick > 0.5 { reset("no frames for \(String(format: "%.1f", now - lastTick)) s"); return }
+        if now - lastTick > 0.5 { unhealthy("no frames for \(String(format: "%.1f", now - lastTick)) s"); return }
         // Mission Control can't be open without its shield.
-        if !shieldIsUp() { reset("shield gone") }
+        if !shieldIsUp() { reset("shield gone"); return }
+        // Open, everything still, fingers off, windows to label, yet no card showing:
+        // something is wedged. Start the session over; restart Peek if that keeps failing.
+        if cards.values.contains(where: { $0.alpha > 0 }) { stuckChecks = 0; return }
+        let labelable = cards.values.contains { c in
+            !c.gone && c.onScreen && !c.overlapped && c.landed && distance(c.real, c.thumb) > 8
+        }
+        if labelable && now - sessionStart > 1.5 && now - lastMotion > 1 && fingerCount < 2 {
+            unhealthy("Mission Control open but no cards")
+        }
+    }
+
+    /// Ten times a second while idle (~0.2 ms each): is Mission Control open without us
+    /// knowing? The opening event sometimes never comes (often the first one after launch).
+    private func lookout() {
+        guard !showing, shieldIsUp() else { return }
+        let missed = CACurrentMediaTime() - lastEventAt > 0.3   // not just racing the event
+        debug("lookout: Mission Control open, missed=\(missed)")
+        search(maxAttempts: 1)
+        guard missed else { return }
+        missedOpenings += 1
+        // Missing several in a row means our event hook died: start fresh.
+        if missedOpenings >= 3 { missedOpenings = 0; restartFresh("missed Mission Control opening 3 times") }
+    }
+
+    /// Something's wrong in a session: start it over, and restart Peek if that doesn't help.
+    private func unhealthy(_ why: String) {
+        stuckChecks += 1
+        debug("watchdog: \(why) (\(stuckChecks))")
+        if stuckChecks >= 3 { stuckChecks = 0; restartFresh(why) }
+        reset(why)
     }
 
     // MARK: Triggers
@@ -558,8 +596,9 @@ final class Peek: NSObject, NSApplicationDelegate {
 
     fileprivate func missionControlToggled() {
         let now = CACurrentMediaTime()
+        lastEventAt = now
         debug("ws event, showing=\(showing) fingers=\(fingerCount) sinceMotion=\(String(format: "%.2f", now - lastMotion))")
-        if !showing { search(maxAttempts: 125); return }   // up to 1 s for the shield
+        if !showing { missedOpenings = 0; search(maxAttempts: 125); return }   // up to 1 s for the shield
         // A session whose frames stopped is stale: this event is a new opening.
         if now - lastTick > 0.3 { reset("stale session"); return }
         // Probably closing. With no swipe in progress (keyboard, hot corner, clicking a
@@ -612,6 +651,7 @@ final class Peek: NSObject, NSApplicationDelegate {
         closeEventAt = 0
         allLanded = false
         lastTick = CACurrentMediaTime()
+        sessionStart = lastTick
         if stages.isEmpty { buildStages() }
         for st in stages { st.window.orderFrontRegardless() }   // empty and clear until cards show
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
@@ -824,6 +864,7 @@ final class Peek: NSObject, NSApplicationDelegate {
         let known = Dictionary(uniqueKeysWithValues: cards.map { ($0.key, $0.value.real) })
         let me = getpid()
         let cid = self.cid
+        let gen = queryGeneration
         queryQueue.async { [weak self] in
             let t0 = CACurrentMediaTime()
             var samples: [CGWindowID: Sample] = [:]
@@ -847,7 +888,7 @@ final class Peek: NSObject, NSApplicationDelegate {
             }
             if traceOn { debug(String(format: "Q %.4f %.2f", t0, (CACurrentMediaTime() - t0) * 1000)) }
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, gen == self.queryGeneration else { return }
                 self.queryInFlight = false
                 guard self.showing else { return }
                 self.apply(samples, shieldUp: shieldUp, at: t0)
@@ -973,7 +1014,7 @@ final class Peek: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         let login = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin(_:)), keyEquivalent: "")
         login.target = self
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        login.state = agentInstalled ? .on : .off
         menu.addItem(login)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Peek", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -981,16 +1022,16 @@ final class Peek: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleLogin(_ item: NSMenuItem) {
-        do {
-            if SMAppService.mainApp.status == .enabled {
-                try SMAppService.mainApp.unregister()
-            } else {
-                try SMAppService.mainApp.register()
-            }
-        } catch {
-            NSLog("Peek: login item change failed: \(error)")
+        // On: launchd runs Peek from now on (at login, and again if it ever dies).
+        // Off: not at the next login; this session carries on as it is.
+        agentWanted = !agentInstalled
+        if agentWanted {
+            installAgent()
+            if !launchedByLaunchd { launchctl("kickstart", "gui/\(getuid())/\(agentLabel)") }  // takes over
+        } else {
+            removeAgent()
         }
-        item.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        item.state = agentInstalled ? .on : .off
     }
 }
 
