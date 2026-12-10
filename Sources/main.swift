@@ -175,6 +175,7 @@ func makeBlurView() -> NSView {
 /// is open makes macOS animate it to its new place, so cards visibly slid in from wherever
 /// they were. Moving a view inside a window that stays put is instant.)
 final class Stage {
+    static var pinnedOne = false
     let window: NSWindow
     let root: NSView
     let frame: NSRect
@@ -188,6 +189,11 @@ final class Stage {
         window.ignoresMouseEvents = true          // clicks go straight to Mission Control
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        // Test only: start stuck to one desktop, as macOS sometimes leaves it.
+        if ProcessInfo.processInfo.environment["PEEK_TEST_PINNED"] != nil && !Stage.pinnedOne {
+            Stage.pinnedOne = true
+            window.collectionBehavior = [.ignoresCycle]
+        }
         window.isReleasedWhenClosed = false
         window.animationBehavior = .none
         root = NSView(frame: NSRect(origin: .zero, size: frame.size))
@@ -248,6 +254,14 @@ struct Sample {
 func pixelRect(_ r: NSRect) -> NSRect {
     let x = r.minX.rounded(), y = r.minY.rounded()
     return NSRect(x: x, y: y, width: r.maxX.rounded() - x, height: r.maxY.rounded() - y)
+}
+
+/// Whether the window server is showing this window right now (on this desktop).
+func isOnscreen(_ w: NSWindow) -> Bool {
+    guard w.windowNumber > 0,
+          let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(w.windowNumber)) as? [[String: Any]])?.first
+    else { return false }
+    return (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
 }
 
 func nearlyEqual(_ a: NSRect, _ b: NSRect) -> Bool {
@@ -484,6 +498,7 @@ final class Peek: NSObject, NSApplicationDelegate {
             queryInFlight = false
         }
         guard showing else { return }
+        verifyStages()
         // Frames stopped arriving (display link stalled, screen went away): recover.
         if now - lastTick > 0.5 { unhealthy("no frames for \(String(format: "%.1f", now - lastTick)) s"); return }
         // Mission Control can't be open without its shield.
@@ -613,7 +628,11 @@ final class Peek: NSObject, NSApplicationDelegate {
         shownIDs.removeAll(); firstShowAt = 0; maxFingers = fingerCount; heldByFingers = false
         diag("open via \(openReason), fingers=\(fingerCount)")
         if stages.isEmpty { buildStages() }
-        for st in stages { st.window.orderFrontRegardless() }   // empty and clear until cards show
+        for st in stages {
+            st.window.collectionBehavior.insert(.canJoinAllSpaces)   // in case macOS dropped it
+            st.window.orderFrontRegardless()                         // empty and clear until cards show
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in self?.verifyStages() }
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         if let link = screen?.displayLink(target: self, selector: #selector(tick(_:))) {
             link.add(to: .main, forMode: .common)
@@ -662,6 +681,19 @@ final class Peek: NSObject, NSApplicationDelegate {
     private func recycle(_ card: Card) {
         card.overlay.alpha = 0
         pool.append(card.overlay)
+    }
+
+    /// macOS sometimes leaves a stage window attached to one desktop instead of all of them
+    /// (seen after switching desktops): on any other desktop the cards are drawn into a
+    /// window that isn't shown. Check the window server really shows each stage; if not,
+    /// replace them (cards move over to the new ones on the next frame).
+    private func verifyStages() {
+        guard showing else { return }
+        let hidden = stages.filter { !isOnscreen($0.window) }
+        guard !hidden.isEmpty else { return }
+        diag("stage window not on this desktop (\(hidden.count) of \(stages.count)), replacing")
+        buildStages()
+        for st in stages { st.window.orderFrontRegardless() }
     }
 
     private func buildStages() {
