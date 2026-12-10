@@ -52,7 +52,7 @@ func takeOverOrHandOff() -> Bool {
             if running { return false }
             Thread.sleep(forTimeInterval: 0.1)
         }
-        NSLog("Peek: agent didn't start, running without it")
+        diag("agent didn't start, running without it")
     }
     // No agent (turned off, or failing): run here, as the only copy.
     return others.isEmpty
@@ -113,13 +113,13 @@ func launchctl(_ args: String...) -> Bool {
 }
 
 /// Exit so launchd starts a fresh copy. Only when launchd will (otherwise nothing would
-/// bring Peek back), and at most once every 2 minutes so a lasting problem can't loop.
+/// bring Peek back), and at most once a minute so a lasting problem can't loop.
 func restartFresh(_ why: String) {
-    NSLog("Peek: restarting: \(why)")
+    diag("restart: \(why)")
     guard launchedByLaunchd else { return }
     let d = UserDefaults.standard
     let now = Date().timeIntervalSince1970
-    guard now - d.double(forKey: "lastSelfRestart") > 120 else { return }
+    guard now - d.double(forKey: "lastSelfRestart") > 60 else { return }
     d.set(now, forKey: "lastSelfRestart")
     d.synchronize()
     exit(1)
@@ -138,7 +138,8 @@ func startHangWatch() {
     timer.setEventHandler {
         lock.lock(); let last = pong; lock.unlock()
         if CACurrentMediaTime() - last > 8 {
-            NSLog("Peek: main thread hung for %.0f s, exiting for a restart", CACurrentMediaTime() - last)
+            diag(String(format: "main thread hung for %.0f s, exiting for a restart", CACurrentMediaTime() - last))
+            Thread.sleep(forTimeInterval: 0.2)   // let the line reach the log
             exit(2)
         }
         DispatchQueue.main.async { lock.lock(); pong = CACurrentMediaTime(); lock.unlock() }

@@ -22,6 +22,33 @@ func debug(_ s: @autoclosure () -> String) {
     if debugOn { fputs(String(format: "%.3f ", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000)) + s() + "\n", stderr) }
 }
 let traceOn = ProcessInfo.processInfo.environment["PEEK_TRACE"] != nil
+
+/// Always on, a line or two per Mission Control session: ~/Library/Logs/Peek.log (kept
+/// under 1 MB, the previous one as Peek.log.1). When Peek misbehaves, this says why.
+private let diagQueue = DispatchQueue(label: "peek.diag", qos: .utility)
+private let diagURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Peek.log")
+private let diagTime: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+    return f
+}()
+func diag(_ s: String) {
+    debug(s)
+    let line = diagTime.string(from: Date()) + " " + s + "\n"
+    diagQueue.async {
+        let fm = FileManager.default
+        if let size = (try? fm.attributesOfItem(atPath: diagURL.path))?[.size] as? Int, size > 1_000_000 {
+            let old = diagURL.appendingPathExtension("1")
+            try? fm.removeItem(at: old)
+            try? fm.moveItem(at: diagURL, to: old)
+        }
+        if let h = try? FileHandle(forWritingTo: diagURL) {
+            h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
+        } else {
+            try? line.data(using: .utf8)!.write(to: diagURL)
+        }
+    }
+}
 let skipOwners: Set<String> = ["WindowManager", "Dock", "Window Server", "Peek"]
 
 func cgToCocoa(_ r: CGRect) -> NSRect {
@@ -339,7 +366,7 @@ final class Peek: NSObject, NSApplicationDelegate {
     /// Mission Control is at rest: fingers off the trackpad (while they're on, the user is
     /// still moving the windows) and every window has stopped. Deliberately not the
     /// fully-open signal: it can switch on with Mission Control closed or mid-swipe.
-    private var settled: Bool { fingerCount < 2 && allLanded }
+    private var settled: Bool { allLanded && (fingerCount < 2 || restingOpen) }
     private var allLanded = false
     private var lastTick: CFTimeInterval = 0
     private var tickCount = 0
@@ -350,6 +377,14 @@ final class Peek: NSObject, NSApplicationDelegate {
     private var queryInFlight = false
     private var sessionStart: CFTimeInterval = 0
     private var stuckChecks = 0       // failed health checks in a row
+    private var openReason = ""       // what made us look for Mission Control (for the log)
+    private var shownIDs = Set<CGWindowID>()
+    private var firstShowAt: CFTimeInterval = 0
+    private var maxFingers: Int32 = 0
+    private var heldByFingers = false // fingers kept cards back at some point
+    /// Every window has sat still for a moment: Mission Control is at rest, whatever is
+    /// touching the trackpad (a resting palm or thumb counts as a touch).
+    private var restingOpen: Bool { allLanded && CACurrentMediaTime() - lastMotion > 0.3 }
     private var lastEventAt: CFTimeInterval = 0
     private var missedOpenings = 0    // times the watchdog found Mission Control open unnoticed
     private var queryStartedAt: CFTimeInterval = 0
@@ -370,7 +405,7 @@ final class Peek: NSObject, NSApplicationDelegate {
         // Private SkyLight event 1508: posted the instant Mission Control starts opening
         // or closing (macOS 26+). The sentinel below is the fallback.
         let reg = CGSRegisterNotifyProc(missionControlEvent, 1508, nil)
-        debug("launched, ws register=\(reg)")
+        diag("launched pid \(getpid())\(launchedByLaunchd ? " by launchd" : ""), event hook \(reg == 0 ? "ok" : "failed (\(reg))"), style \(Settings.style.rawValue)")
         prewarm()
         startTrackpadWatch()
 
@@ -393,9 +428,21 @@ final class Peek: NSObject, NSApplicationDelegate {
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
                      NSWorkspace.sessionDidBecomeActiveNotification] {
             ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
-                startTrackpadWatch()
-                self?.reset(n.name.rawValue)
+                self?.recover(after: n.name.rawValue)
             }
+        }
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                     NSWorkspace.sessionDidResignActiveNotification] {
+            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
+                diag(n.name.rawValue)
+                self?.reset(n.name.rawValue)     // don't carry a session through it
+            }
+        }
+        // Screen lock and unlock (no NSWorkspace notification for these).
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { _ in diag("screen locked") }
+        dnc.addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.recover(after: "screen unlocked")
         }
         // Self-check twice a second (one window-list read, ~2 ms): Peek must never miss
         // Mission Control or stay stuck, whatever went wrong.
@@ -407,10 +454,23 @@ final class Peek: NSObject, NSApplicationDelegate {
         RunLoop.main.add(look, forMode: .common)
     }
 
+    /// After sleep, unlock or a user switch: reattach the trackpad, start clean, and check
+    /// again a moment later (the window server and trackpad can take a second to come back).
+    private func recover(after why: String) {
+        diag(why)
+        startTrackpadWatch()
+        reset(why)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            startTrackpadWatch()
+            if self?.showing == false { self?.search(maxAttempts: 1) }
+        }
+    }
+
     /// End any session and look again for Mission Control (it may be open right now).
     private func reset(_ why: String) {
         debug("reset: \(why)")
-        if showing { end() } else { search(maxAttempts: 40) }
+        diag("reset: \(why)")
+        if showing { end() } else { openReason = "reset (\(why))"; search(maxAttempts: 40) }
     }
 
     private func watchdog() {
@@ -418,7 +478,7 @@ final class Peek: NSObject, NSApplicationDelegate {
         // A window-list read that never came back (window server stall) would freeze every
         // card. Drop it and read on a fresh queue; its late answer is ignored.
         if queryInFlight && now - queryStartedAt > 1 {
-            debug("watchdog: window query hung")
+            diag("watchdog: window query hung")
             queryGeneration += 1
             queryQueue = DispatchQueue(label: "peek.track.\(queryGeneration)", qos: .userInteractive)
             queryInFlight = false
@@ -428,14 +488,13 @@ final class Peek: NSObject, NSApplicationDelegate {
         if now - lastTick > 0.5 { unhealthy("no frames for \(String(format: "%.1f", now - lastTick)) s"); return }
         // Mission Control can't be open without its shield.
         if !shieldIsUp() { reset("shield gone"); return }
-        // Open, everything still, fingers off, windows to label, yet no card showing:
-        // something is wedged. Start the session over; restart Peek if that keeps failing.
-        if cards.values.contains(where: { $0.alpha > 0 }) { stuckChecks = 0; return }
-        let labelable = cards.values.contains { c in
-            !c.gone && c.onScreen && !c.overlapped && c.landed && distance(c.real, c.thumb) > 8
-        }
-        if labelable && now - sessionStart > 1.5 && now - lastMotion > 1 && fingerCount < 2 {
-            unhealthy("Mission Control open but no cards")
+        // Open and everything still, yet a window that should have a card has none:
+        // something is wedged. Refresh the session (cards come straight back); restart
+        // Peek if that keeps failing.
+        let bare = bareWindows()
+        if bare.isEmpty { stuckChecks = 0; return }
+        if now - sessionStart > 1 && now - lastMotion > 0.6 {
+            unhealthy("\(bare.count) of \(cards.count) windows without a card")
         }
     }
 
@@ -445,6 +504,7 @@ final class Peek: NSObject, NSApplicationDelegate {
         guard !showing, shieldIsUp() else { return }
         let missed = CACurrentMediaTime() - lastEventAt > 0.3   // not just racing the event
         debug("lookout: Mission Control open, missed=\(missed)")
+        openReason = missed ? "lookout (no open event)" : "lookout"
         search(maxAttempts: 1)
         guard missed else { return }
         missedOpenings += 1
@@ -456,6 +516,7 @@ final class Peek: NSObject, NSApplicationDelegate {
     private func unhealthy(_ why: String) {
         stuckChecks += 1
         debug("watchdog: \(why) (\(stuckChecks))")
+        diag("unhealthy: \(why) (\(stuckChecks) in a row)")
         if stuckChecks >= 3 { stuckChecks = 0; restartFresh(why) }
         reset(why)
     }
@@ -488,14 +549,14 @@ final class Peek: NSObject, NSApplicationDelegate {
     @objc private func occlusionChanged() {
         fullyOpen = !sentinel.occlusionState.contains(.visible)
         debug("occlusion fullyOpen=\(fullyOpen)")
-        if fullyOpen && !showing { search(maxAttempts: 3) }
+        if fullyOpen && !showing { openReason = "occlusion"; search(maxAttempts: 3) }
     }
 
     fileprivate func missionControlToggled() {
         let now = CACurrentMediaTime()
         lastEventAt = now
         debug("ws event, showing=\(showing) fingers=\(fingerCount) sinceMotion=\(String(format: "%.2f", now - lastMotion))")
-        if !showing { missedOpenings = 0; search(maxAttempts: 125); return }   // up to 1 s for the shield
+        if !showing { missedOpenings = 0; openReason = "event"; search(maxAttempts: 125); return }   // up to 1 s for the shield
         // A session whose frames stopped is stale: this event is a new opening.
         if now - lastTick > 0.3 { reset("stale session"); return }
         // Probably closing. With no swipe in progress (keyboard, hot corner, clicking a
@@ -549,6 +610,8 @@ final class Peek: NSObject, NSApplicationDelegate {
         allLanded = false
         lastTick = CACurrentMediaTime()
         sessionStart = lastTick
+        shownIDs.removeAll(); firstShowAt = 0; maxFingers = fingerCount; heldByFingers = false
+        diag("open via \(openReason), fingers=\(fingerCount)")
         if stages.isEmpty { buildStages() }
         for st in stages { st.window.orderFrontRegardless() }   // empty and clear until cards show
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
@@ -560,7 +623,7 @@ final class Peek: NSObject, NSApplicationDelegate {
     }
 
     private func end() {
-        debug("end")
+        logSession()
         showing = false
         displayLink?.invalidate(); displayLink = nil
         for card in cards.values { recycle(card) }
@@ -568,7 +631,32 @@ final class Peek: NSObject, NSApplicationDelegate {
         for st in stages { st.window.orderOut(nil) }
         // Swiping down and straight back up can reopen Mission Control while we were still
         // winding down, with its "opening" event already spent. Keep looking briefly.
+        openReason = "after close"
         search(maxAttempts: 75)
+    }
+
+    /// Windows sitting in Mission Control, uncovered, that should have a card but don't.
+    private func bareWindows() -> [(CGWindowID, Card)] {
+        cards.filter { _, c in
+            c.alpha == 0 && !c.gone && c.onScreen && !c.overlapped && c.landed && !closing(c)
+                && distance(c.real, c.thumb) > 8
+        }.map { ($0.key, $0.value) }
+    }
+
+    /// One line per session; for any window left without a card, why.
+    private func logSession() {
+        let now = CACurrentMediaTime()
+        let first = firstShowAt > 0 ? String(format: "%.0f ms", (firstShowAt - sessionStart) * 1000) : "never"
+        diag(String(format: "close after %.1f s: %d windows, %d labelled, first at %@, max fingers %d%@",
+                    now - sessionStart, cards.count, shownIDs.count, first, maxFingers,
+                    heldByFingers ? ", fingers held cards back" : ""))
+        guard now - sessionStart > 0.8 else { return }
+        for (wid, c) in bareWindows() {
+            diag(String(format: "  no card %u: progress %.2f%@ transformed=%d onScreen=%d overlapped=%d landed=%d still=%d sliding=%d receding=%d gone=%d dist=%.0f",
+                        wid, c.lastProgress, c.hasFinal ? " (known spot)" : "", c.everTransformed ? 1 : 0, c.onScreen ? 1 : 0,
+                        c.overlapped ? 1 : 0, c.landed ? 1 : 0, c.stillFrames, c.sliding ? 1 : 0, c.receding ? 1 : 0,
+                        c.gone ? 1 : 0, distance(c.real, c.thumb)))
+        }
     }
 
     private func recycle(_ card: Card) {
@@ -598,6 +686,7 @@ final class Peek: NSObject, NSApplicationDelegate {
         // A window-list query normally answers in ~3 ms. When the window server stalls
         // it, a transition is starting and we can't see where windows are going.
         let stalled = queryInFlight && now - queryStartedAt > 0.016
+        maxFingers = max(maxFingers, fingerCount)
 
         // Which cards may show this frame. Cards appear together: the first ones wait until
         // every window that will get a card is ready, so they fade in as one.
@@ -682,6 +771,10 @@ final class Peek: NSObject, NSApplicationDelegate {
                 }
             }
             if card.gone && card.alpha == 0 { o.alpha = 0; dead.append(wid); continue }
+            if card.alpha > 0 && !shownIDs.contains(wid) {
+                shownIDs.insert(wid)
+                if firstShowAt == 0 { firstShowAt = CACurrentMediaTime() }
+            }
             if traceOn { debug(String(format: "D %.4f %u %.1f %.1f %.1f %.1f %.3f", link.targetTimestamp, wid, o.frame.minX, cocoaToCGY(o.frame), o.frame.width, o.frame.height, card.alpha)) }
             o.card.contentAlpha = card.contentAlpha
             o.alpha = card.alpha
@@ -731,9 +824,13 @@ final class Peek: NSObject, NSApplicationDelegate {
     private func isReady(_ card: Card) -> Bool {
         guard !closing(card), !card.gone, card.everTransformed, card.onScreen, !card.overlapped else { return false }
         // Fingers on the trackpad: the user may be moving the windows, so nothing new appears.
-        // A card already showing stays until its window actually moves.
-        // (Only the blur follows a finger swipe in; icon and name wait for the fingers.)
-        if fingerCount >= 2 && !card.full { return false }
+        // A card already showing stays until its window actually moves. (Only the blur
+        // follows a finger swipe in; icon and name wait for the fingers.) But once every
+        // window has been still a moment Mission Control is at rest: a resting palm or
+        // thumb mustn't keep cards away. Where we know a window's spot, it must be there.
+        if fingerCount >= 2 && !card.full {
+            if !restingOpen || (card.hasFinal && card.lastProgress < 0.85) { heldByFingers = true; return false }
+        }
         // A window resting at its own frame (as at the end of closing) isn't in Mission
         // Control any more.
         guard card.lastProgress > 0.15 else { return false }
@@ -850,7 +947,8 @@ final class Peek: NSObject, NSApplicationDelegate {
                 return !i.isNull && i.width * i.height >= 0.97 * a
             }
             // Remember where Mission Control put the window once it's fully open and still.
-            if settled && card.landed && card.everTransformed {
+            // (Fingers truly off: a pause mid-swipe isn't where the window ends up.)
+            if allLanded && fingerCount < 2 && card.landed && card.everTransformed {
                 finals[wid] = (card.real, card.thumb)
             }
         }
