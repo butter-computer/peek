@@ -32,8 +32,6 @@ cd ~/peek
 That builds Peek, copies it to `/Applications` and starts it. Its icon appears in the menu
 bar. Open Mission Control (three-finger swipe up, Control + Up Arrow or F3) to see it.
 
-The repository is private for now, so you need access to it on GitHub to clone it.
-
 ## Permissions and safety
 
 - **No privacy permissions.** Peek doesn't need Accessibility, Screen Recording, Input

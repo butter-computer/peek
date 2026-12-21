@@ -63,9 +63,8 @@ git clone https://github.com/butter-computer/peek.git ~/peek
 cd ~/peek
 ```
 
-Use a different folder if the user prefers. If the clone fails with "repository not found"
-or asks for credentials, the repository is private: the user needs access to it on GitHub.
-If they have the GitHub CLI signed in, `gh repo clone butter-computer/peek ~/peek` works too.
+Use a different folder if the user prefers. If `git` isn't available, the Command Line Tools
+from step 2 include it.
 
 If `~/peek` already exists from an earlier install, update it instead:
 `cd ~/peek && git pull`.
