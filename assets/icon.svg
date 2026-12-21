@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024"><defs>
+<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#34353C"/><stop offset="1" stop-color="#0D0D10"/></linearGradient>
+<clipPath id="body"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+<filter id="sh" x="-30%" y="-30%" width="160%" height="170%"><feDropShadow dx="0" dy="16" stdDeviation="20" flood-color="#000" flood-opacity=".28"/></filter>
+<filter id="blur" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="46"/></filter><clipPath id="c0"><rect x="186" y="316" width="652" height="480" rx="84"/></clipPath></defs>
+<g clip-path="url(#body)"><rect x="100" y="100" width="824" height="824" fill="url(#bg)"/><rect x="270" y="216" width="484" height="300" rx="60" fill="#8A8C99" opacity="0.5" filter="url(#sh)"/><rect x="186" y="316" width="652" height="480" rx="84" fill="#23242B" filter="url(#sh)"/>
+<g clip-path="url(#c0)"><g filter="url(#blur)"><circle cx="251.2" cy="412.0" r="240.0" fill="#FF5F8F"/><circle cx="772.8000000000001" cy="412.0" r="240.0" fill="#3FC8FF"/><circle cx="544.6" cy="820.0" r="264.0" fill="#7A5CFF"/></g><rect x="186" y="316" width="652" height="480" fill="#fff" opacity="0.08"/></g>
+<rect x="189" y="319" width="646" height="474" rx="81" fill="none" stroke="#fff" stroke-opacity="0.45" stroke-width="6"/>
+<rect x="414.0" y="397.24" width="196" height="196" rx="52.92" fill="#fff"/><rect x="342.0" y="652.04" width="340" height="62.72" rx="31.36" fill="#fff"/></g></svg>

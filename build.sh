@@ -11,6 +11,7 @@ rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS"
 # Built for this Mac's chip (Apple Silicon or Intel).
 xcrun swiftc -O -whole-module-optimization -target "$(uname -m)-apple-macos14.0" Sources/*.swift -F /System/Library/PrivateFrameworks -framework SkyLight -framework MultitouchSupport -o "$APP/Contents/MacOS/Peek"
 cp Info.plist "$APP/Contents/Info.plist"
+mkdir -p "$APP/Contents/Resources"; cp assets/Peek.icns "$APP/Contents/Resources/Peek.icns"
 codesign --force --sign - "$APP"
 echo "built $APP"
 if [[ "$1" == "--install" ]]; then

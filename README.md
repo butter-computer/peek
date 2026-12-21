@@ -1,3 +1,5 @@
+<img src="assets/icon.png" alt="Peek app icon" width="128">
+
 # Peek
 
 Peek labels your windows in Mission Control. Swipe up and every window gets a blurred card
