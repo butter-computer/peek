@@ -8,6 +8,20 @@ a glance.
 
 It's a tiny menu bar app for macOS. It has no window, no account and no network access.
 
+![Peek's cards over every window, in the Clean style](assets/screenshots/clean.jpg)
+
+| Without Peek | With Peek |
+| --- | --- |
+| ![Plain windows](assets/screenshots/before.jpg) | ![The same windows with cards](assets/screenshots/clean.jpg) |
+
+### Styles
+
+| Glass | Pixelated | Sketch |
+| --- | --- | --- |
+| ![Glass style](assets/screenshots/glass.jpg) | ![Pixelated style](assets/screenshots/pixelated.jpg) | ![Sketch style](assets/screenshots/sketch.jpg) |
+
+<sub>Peek's own cards (Size: Large, Blur: 25%) rendered over a made-up demo desktop.</sub>
+
 ## Install
 
 ### With an AI agent (easiest)
