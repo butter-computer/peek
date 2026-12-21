@@ -3,8 +3,13 @@
 set -e
 cd "$(dirname "$0")"
 APP=build/Peek.app
+if ! xcrun --find swiftc >/dev/null 2>&1; then
+  echo "Swift isn't installed. Run: xcode-select --install   (Apple's free Command Line Tools), then run this again." >&2
+  exit 1
+fi
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS"
-swiftc -O -whole-module-optimization -target arm64-apple-macos14.0 Sources/*.swift -F /System/Library/PrivateFrameworks -framework SkyLight -framework MultitouchSupport -o "$APP/Contents/MacOS/Peek"
+# Built for this Mac's chip (Apple Silicon or Intel).
+xcrun swiftc -O -whole-module-optimization -target "$(uname -m)-apple-macos14.0" Sources/*.swift -F /System/Library/PrivateFrameworks -framework SkyLight -framework MultitouchSupport -o "$APP/Contents/MacOS/Peek"
 cp Info.plist "$APP/Contents/Info.plist"
 codesign --force --sign - "$APP"
 echo "built $APP"
