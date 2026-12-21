@@ -1,8 +1,13 @@
+<div align="center">
+
 <img src="assets/icon.png" alt="Peek app icon" width="128">
 
 # Peek
 
-Labels every window in Mission Control with its app's icon and name. A tiny menu bar app for macOS 14+.
+Labels every window in Mission Control with its app's icon and name.<br>
+A tiny menu bar app for macOS 14+.
+
+</div>
 
 ![Peek's cards over every window](assets/screenshots/clean.jpg)
 
